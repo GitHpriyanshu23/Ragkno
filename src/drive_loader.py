@@ -25,8 +25,12 @@ from langchain_core.documents import Document
 _PROJECT_ROOT = Path(__file__).parent.parent
 load_dotenv(_PROJECT_ROOT / ".env")
 
-# Allow OAuth over HTTP on localhost during development
-os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+# Allow OAuth over plain HTTP only for local development. In production,
+# oauthlib must reject non-HTTPS redirect URIs.
+if os.getenv("ENV", "").strip().lower() in {"production", "prod"}:
+    os.environ.pop("OAUTHLIB_INSECURE_TRANSPORT", None)
+else:
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
 # Allow Google to return all previously granted user scopes without ScopeChangedError
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
@@ -182,7 +186,6 @@ def _save_user_token(user_id: str, creds: Credentials) -> None:
         "refresh_token": creds.refresh_token,
         "token_uri": creds.token_uri,
         "client_id": creds.client_id,
-        "client_secret": creds.client_secret,
         "scopes": list(creds.scopes) if creds.scopes else SCOPES,
         "expiry_ts": creds.expiry.timestamp() if getattr(creds, "expiry", None) else None,
     }
@@ -207,8 +210,8 @@ def load_credentials(user_id: str | None = None) -> Credentials | None:
         token=raw["token"],
         refresh_token=raw.get("refresh_token"),
         token_uri=raw.get("token_uri", "https://oauth2.googleapis.com/token"),
-        client_id=raw["client_id"],
-        client_secret=raw["client_secret"],
+        client_id=os.getenv("GOOGLE_CLIENT_ID") or raw.get("client_id"),
+        client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
         scopes=raw.get("scopes", SCOPES),
     )
     if raw.get("expiry_ts"):

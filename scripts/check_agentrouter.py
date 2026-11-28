@@ -27,7 +27,7 @@ def main():
         with requests.post(
             base + "/chat/completions",
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
-                     "Accept": "text/event-stream", "User-Agent": "codex_cli_rs/0.1.0", "x-app": "cli"},
+                     "Accept": "text/event-stream", "User-Agent": "RagKno/1.0 (+https://github.com/GitHpriyanshu23/Ragkno)"},
             json={"model": model, "messages": [{"role": "user", "content": "Reply with OK."}], "stream": True},
             stream=True, timeout=(10, 45),
         ) as response:

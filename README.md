@@ -123,6 +123,7 @@ Start from [`.env.example`](.env.example). The production-critical settings are:
 | `AGENTROUTER_API_KEY` | Primary model-provider credential |
 | `LLM_PROVIDER` | `agentrouter` or `google` |
 | `RAGKNO_SESSION_SECRET` | Random secret of at least 32 characters |
+| `RAGKNO_ENCRYPTION_KEY` | Optional Fernet key that encrypts stored Drive tokens; derived from the session secret when unset. Changing the active key requires users to reconnect Drive |
 | `FRONTEND_URL` | Canonical HTTPS frontend origin |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google login and Drive OAuth credentials |
 | `GOOGLE_APP_REDIRECT_URI` | Google sign-in callback, normally `https://app.example.com/api/login/google/callback` |
