@@ -30,6 +30,7 @@ dependencies = [
     "psycopg2-binary>=2.9.0",
     "rank-bm25>=0.2.2",
     "bcrypt>=4.0.0",
+    "cryptography>=46.0.0",
 ]
 
 [dependency-groups]

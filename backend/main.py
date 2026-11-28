@@ -7,7 +7,7 @@ FastAPI backend exposing RAG pipeline and Google Drive OAuth endpoints.
 import os
 import uuid
 import json
-import pickle
+import logging
 import base64
 import hashlib
 import hmac
@@ -19,7 +19,7 @@ import re
 from collections import defaultdict, deque
 from typing import Literal
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -35,9 +35,7 @@ import bcrypt
 _PROJECT_ROOT = Path(__file__).parent.parent
 load_dotenv(_PROJECT_ROOT / ".env")
 
-# Allow OAuth over HTTP on localhost during development
-os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
-os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+# OAuth transport settings are applied in src.drive_loader, imported below.
 
 # Patch sys.path so we can import from `src/`
 import sys
@@ -94,6 +92,23 @@ from src.chroma_store import ChromaVectorStore
 from src.database import Database
 from src.chat_memory import ChatMemoryStore
 from src.ingest import MAX_UPLOAD_BYTES, load_uploaded_file, load_url_content
+from src.errors import UserFacingError
+import requests
+
+log = logging.getLogger("ragkno.api")
+
+
+def _server_error(action: str, error: Exception) -> HTTPException:
+    """Log the real failure and return a response without internal details."""
+    log.error("%s failed", action, exc_info=error)
+    return HTTPException(status_code=500, detail=f"{action} failed. Please try again.")
+
+
+def _public_answer_error(error: Exception) -> str:
+    if isinstance(error, UserFacingError):
+        return str(error)
+    log.error("Answer generation failed", exc_info=error)
+    return "The response failed before it completed. Please try again."
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -179,7 +194,7 @@ def _get_rag():
     with _runtime_lock:
         if _rag_search_instance is None:
             from src.search import RAGSearch
-            _rag_search_instance = RAGSearch(persist_dir=STORE_DIR)
+            _rag_search_instance = RAGSearch(persist_dir=STORE_DIR, vectorstore=_get_store())
         return _rag_search_instance
 
 
@@ -394,9 +409,14 @@ def login_google_callback(
             GoogleAuthRequest(),
             os.getenv("GOOGLE_CLIENT_ID"),
         )
-        stored_user = _db.upsert_user(user_info)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Google login failed: {e}") from e
+        log.warning("Google login token verification failed", exc_info=e)
+        raise HTTPException(status_code=400, detail="Google login failed. Please try again.") from e
+    try:
+        stored_user = _db.upsert_user(user_info)
+    except ValueError as e:
+        # Account-linking conflicts carry messages written for the user.
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     response = RedirectResponse(url=f"{FRONTEND_URL}/chat")
     _set_session_cookie(response, stored_user)
@@ -489,38 +509,54 @@ def auth_password_login(payload: PasswordLoginRequest, request: Request, respons
     return _auth_response(user)
 
 
-@app.get("/auth/avatar", summary="Proxy active user Google avatar image")
-async def auth_avatar(request: Request, url: str | None = None):
-    target_url = None
-    if url and url.startswith("https://lh3.googleusercontent.com/"):
-        target_url = url
-    else:
-        user = _session_user_from_request(request)
-        if user and user.get("picture"):
-            target_url = user["picture"]
+_AVATAR_HOST = "lh3.googleusercontent.com"
+_AVATAR_MAX_BYTES = 2 * 1024 * 1024
 
+
+def _is_google_avatar_url(value: str | None) -> bool:
+    if not value:
+        return False
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.hostname == _AVATAR_HOST
+        and not parts.username
+        and not parts.password
+        and port is None
+    )
+
+
+@app.get("/auth/avatar", summary="Proxy active user Google avatar image")
+def auth_avatar(request: Request, url: str | None = None):
+    # Signed-in users only, so this cannot be used as an anonymous image proxy.
+    # The explicit url keeps an already-rendered avatar stable when another
+    # window switches the shared session cookie; it is limited to Google's
+    # profile-image host.
+    user = _session_user_from_request(request)
+    if not user or not user.get("id"):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    target_url = url if _is_google_avatar_url(url) else None
+    if target_url is None and _is_google_avatar_url(user.get("picture")):
+        target_url = user["picture"]
     if not target_url:
         raise HTTPException(status_code=404, detail="No avatar found.")
 
+    no_store = {"Cache-Control": "private, no-store"}
     import urllib.request
     try:
-        req = urllib.request.Request(
-            target_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        )
+        req = urllib.request.Request(target_url, headers={"User-Agent": "RagKno/1.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
-            content = resp.read()
-            media_type = resp.headers.get("content-type", "image/jpeg")
-            return Response(
-                content=content,
-                media_type=media_type,
-                headers={
-                    "Cache-Control": "private, no-store",
-                    "Access-Control-Allow-Origin": "*",
-                },
-            )
-    except Exception as e:
-        return RedirectResponse(url=target_url, headers={"Cache-Control": "private, no-store"})
+            media_type = str(resp.headers.get("content-type", "image/jpeg") or "")
+            content = resp.read(_AVATAR_MAX_BYTES + 1)
+        if not media_type.lower().startswith("image/") or len(content) > _AVATAR_MAX_BYTES:
+            raise ValueError("Avatar response is not a reasonably sized image")
+        return Response(content=content, media_type=media_type, headers=no_store)
+    except Exception:
+        return RedirectResponse(url=target_url, headers=no_store)
 
 
 
@@ -652,7 +688,7 @@ def drive_files(request: Request):
         files = list_drive_files(creds)
         return {"files": files}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _server_error("Listing Drive files", e) from e
 
 
 class DriveSyncRequest(BaseModel):
@@ -769,7 +805,7 @@ def ingest_unindex(req: UnindexRequest, request: Request):
             "message": f"Unindexed source successfully ({removed_chunks} chunk(s) removed).",
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _server_error("Removing the source", e) from e
 
 
 @app.post("/drive/sync", summary="Ingest selected Drive files into Chroma vector store")
@@ -812,7 +848,7 @@ def _index_drive(user, req, progress=None):
 
         return {"message": f"Synced {len(indexed)} source(s) into the vector store.", "count": sum(item["chunk_count"] for item in indexed), "sources": [_source_result(item) for item in indexed]}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _server_error("Syncing Drive files", e) from e
 
 
 @app.delete("/drive/disconnect", summary="Disconnect Google Drive for active user")
@@ -875,8 +911,11 @@ def _index_uploaded_files(user, files, progress=None):
             documents.extend(file_docs)
             result["status"] = "ready"
             result["page_count"] = len(file_docs)
-        except Exception as error:
+        except ValueError as error:
             result["error"] = str(error)
+        except Exception as error:
+            log.warning("Could not parse uploaded file %r", name, exc_info=error)
+            result["error"] = "Could not read text from this file"
         preliminary.append(result)
 
     try:
@@ -921,7 +960,7 @@ def _index_uploaded_files(user, files, progress=None):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _server_error("Indexing the uploaded files", e) from e
 
 
 from src.ingestion_jobs import IngestionJobs
@@ -1026,8 +1065,11 @@ def ingest_url(req: UrlIngestRequest, request: Request):
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except requests.RequestException as e:
+        log.warning("URL fetch failed", exc_info=e)
+        raise HTTPException(status_code=400, detail="The URL could not be fetched. Check that the page is public and try again.") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _server_error("Indexing the URL", e) from e
 
 
 # ---------------------------------------------------------------------------
@@ -1232,7 +1274,7 @@ def handle_query(req: QueryRequest, request: Request):
         }
     except Exception as e:
         _db.complete_query_exchange(req.request_id, thread_id, user_id, req.query.strip(), "The response failed before it completed.", [], error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_public_answer_error(e)) from e
 
 
 @app.post("/query/stream", summary="RAG query with server-sent events")
@@ -1339,7 +1381,7 @@ def handle_query_stream(req: QueryRequest, request: Request, background_tasks: B
                 "".join(answer_parts).strip() or "The response failed before it completed.",
                 prepared_sources, error=str(e),
             )
-            yield _sse_event("error", {"request_id": req.request_id, "message": str(e), "interrupted": True})
+            yield _sse_event("error", {"request_id": req.request_id, "message": _public_answer_error(e), "interrupted": True})
 
     return StreamingResponse(
         event_generator(),

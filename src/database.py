@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 
+from src import token_crypto
+
 load_dotenv()
 
 
@@ -867,11 +869,13 @@ class Database:
         if not uid:
             raise ValueError("user_id is required to save drive token")
 
-        token = token_data.get("token") or ""
-        refresh_token = token_data.get("refresh_token")
+        token = token_crypto.encrypt(token_data.get("token") or "")
+        refresh_token = token_crypto.encrypt(token_data.get("refresh_token"))
         token_uri = token_data.get("token_uri") or "https://oauth2.googleapis.com/token"
         client_id = token_data.get("client_id") or ""
-        client_secret = token_data.get("client_secret") or ""
+        # The OAuth client secret is app configuration (GOOGLE_CLIENT_SECRET),
+        # not per-user data, so it is never written to this table.
+        client_secret = ""
         scopes = token_data.get("scopes") or []
         scopes_json = json.dumps(scopes)
         expiry_ts = token_data.get("expiry_ts")
@@ -884,7 +888,7 @@ class Database:
 
             if existing:
                 # Keep existing refresh_token if new one is omitted by Google
-                final_refresh = refresh_token or existing.get("refresh_token")
+                final_refresh = refresh_token or token_crypto.encrypt(existing.get("refresh_token"))
                 conn.execute(
                     text(
                         """
@@ -946,6 +950,31 @@ class Database:
             if not row:
                 return None
             res = dict(row)
+            try:
+                res["token"] = token_crypto.decrypt(res.get("token"))
+                res["refresh_token"] = token_crypto.decrypt(res.get("refresh_token"))
+            except token_crypto.TokenDecryptionError:
+                print(f"[WARN] Drive token for user {uid} cannot be decrypted; the user must reconnect Drive.")
+                return None
+            stored_token, stored_refresh = row.get("token"), row.get("refresh_token")
+            needs_migration = bool(row.get("client_secret")) or any(
+                value and not token_crypto.is_encrypted(value) for value in (stored_token, stored_refresh)
+            )
+            if needs_migration:
+                # Re-encrypt rows written before tokens were encrypted, and drop
+                # the per-user copy of the OAuth client secret.
+                conn.execute(
+                    text(
+                        "UPDATE user_drive_tokens SET token = :token, refresh_token = :refresh_token, "
+                        "client_secret = '' WHERE user_id = :uid"
+                    ),
+                    {
+                        "uid": uid,
+                        "token": token_crypto.encrypt(res["token"]),
+                        "refresh_token": token_crypto.encrypt(res["refresh_token"]),
+                    },
+                )
+            res.pop("client_secret", None)
             try:
                 res["scopes"] = json.loads(res.get("scopes_json") or "[]")
             except Exception:

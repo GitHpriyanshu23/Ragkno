@@ -16,6 +16,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from sentence_transformers import CrossEncoder
 
 from src.chroma_store import ChromaVectorStore
+from src.errors import UserFacingError
 
 try:
     from rank_bm25 import BM25Okapi
@@ -24,20 +25,23 @@ except Exception:
 
 load_dotenv()
 
+AGENTROUTER_HEADERS = {"User-Agent": "RagKno/1.0 (+https://github.com/GitHpriyanshu23/Ragkno)"}
 EMPTY_ANSWER_MESSAGE = "I couldn’t finish this answer. Please try asking again or rephrasing your question."
 DOCUMENT_SCOPE_MARKER = "RAGKNO_DOCUMENT_SCOPE"
 
 class RAGSearch:
-    def __init__(self, persist_dir: str = "chroma_store", embedding_model: str = "all-MiniLM-L6-v2", llm_model: str = "deepseek-v4-flash"):
-        self.vectorstore = ChromaVectorStore(persist_dir=persist_dir, embedding_model=embedding_model)
-        print(f"[INFO] RAGSearch using ChromaVectorStore at '{persist_dir}'")
+    def __init__(self, persist_dir: str = "chroma_store", embedding_model: str = "all-MiniLM-L6-v2", llm_model: str = "deepseek-v4-flash", vectorstore: ChromaVectorStore | None = None):
+        # Reuse the caller's store when given, so the process holds one copy of
+        # the embedding model and one Chroma client per persist directory.
+        self.vectorstore = vectorstore or ChromaVectorStore(persist_dir=persist_dir, embedding_model=embedding_model)
+        print(f"[INFO] RAGSearch using ChromaVectorStore at '{getattr(self.vectorstore, 'persist_dir', persist_dir)}'")
 
         self.agentrouter_api_key = os.getenv("AGENTROUTER_API_KEY") or os.getenv("AGENT_ROUTER_API_KEY")
         self.agentrouter_base_url = os.getenv("AGENTROUTER_BASE_URL", "https://agentrouter.org/v1")
         self.google_api_key = os.getenv("GOOGLE_API_KEY")
         self.agentrouter_fallback_enabled = os.getenv("LLM_AGENTROUTER_FALLBACK_ENABLED", "false").lower() == "true"
         self.agentrouter_fallback_model = os.getenv("AGENTROUTER_MODEL", llm_model)
-        self.agentrouter_headers = {"User-Agent": "codex_cli_rs/0.1.0", "x-app": "cli"}
+        self.agentrouter_headers = dict(AGENTROUTER_HEADERS)
         self._model_cooldowns = {}
         # Provider latency can spike before the first streamed token. Keep the
         # connect window short, but never inherit an impractically small read
@@ -64,10 +68,6 @@ class RAGSearch:
         elif self.agentrouter_api_key:
             self.provider = "agentrouter"
             self.llm_model = os.getenv("AGENTROUTER_MODEL", llm_model)
-            self.agentrouter_headers = {
-                "User-Agent": "codex_cli_rs/0.1.0",
-                "x-app": "cli",
-            }
             self.llm = ChatOpenAI(
                 api_key=self.agentrouter_api_key,
                 base_url=self.agentrouter_base_url,
@@ -107,7 +107,7 @@ class RAGSearch:
 
     def _build_llm(self, model_name: str):
         if model_name not in self.allowed_models:
-            raise ValueError("Requested model is not enabled by the server")
+            raise UserFacingError("Requested model is not enabled by the server")
         if self.provider == "agentrouter":
             return ChatOpenAI(
                 api_key=self.agentrouter_api_key,
@@ -116,17 +116,14 @@ class RAGSearch:
                 streaming=True,
                 timeout=self.request_timeout_seconds,
                 max_retries=0,
-                default_headers=getattr(self, "agentrouter_headers", {
-                    "User-Agent": "codex_cli_rs/0.1.0",
-                    "x-app": "cli",
-                }),
+                default_headers=getattr(self, "agentrouter_headers", AGENTROUTER_HEADERS),
             )
         return ChatGoogleGenerativeAI(google_api_key=self.google_api_key, model=model_name, timeout=self.request_timeout_seconds, max_retries=0)
 
     def _model_candidates(self, requested_model: str | None = None) -> list[str]:
         primary = (requested_model or self.llm_model).strip()
         if primary not in self.allowed_models:
-            raise ValueError("Requested model is not enabled by the server")
+            raise UserFacingError("Requested model is not enabled by the server")
         return list(dict.fromkeys([primary, *self.fallback_models]))
 
     def _provider_candidates(self, requested_model=None):
@@ -241,7 +238,7 @@ class RAGSearch:
                 if index == 0 and not self._should_fallback_for_error(str(err)):
                     raise
                 print(f"[WARN] Model '{model}' failed: {err}")
-        raise RuntimeError(self._exhausted_provider_message(first_error, streaming=False)) from first_error
+        raise UserFacingError(self._exhausted_provider_message(first_error, streaming=False)) from first_error
 
     def _stream_with_fallback(self, prompt: str, requested_model: str | None = None) -> Iterator[str]:
         def stream_from_llm(llm) -> Iterator[str]:
@@ -283,7 +280,7 @@ class RAGSearch:
                 except Exception as err:
                     first_error = first_error or err
                     if emitted:
-                        raise RuntimeError("Response stream was interrupted") from err
+                        raise UserFacingError("Response stream was interrupted") from err
                     transient = self._should_fallback_for_error(str(err))
                     rate_limited = self._cool_down_rate_limited_model(provider, model, err)
                     if transient and not rate_limited and attempt == 0:
@@ -294,7 +291,7 @@ class RAGSearch:
                         raise
                     print(f"[WARN] Model '{model}' stream failed: {err}")
                     break
-        raise RuntimeError(self._exhausted_provider_message(first_error, streaming=True)) from first_error
+        raise UserFacingError(self._exhausted_provider_message(first_error, streaming=True)) from first_error
 
     def _stream_agentrouter_response(self, prompt: str, model: str) -> Iterator[str]:
         """Read AgentRouter SSE directly.
