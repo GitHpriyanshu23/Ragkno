@@ -2,7 +2,7 @@ import tempfile
 import ipaddress
 import socket
 from pathlib import Path
-from typing import Iterable, List
+from typing import List
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -52,13 +52,6 @@ def load_uploaded_file(file_name: str, content: bytes) -> List[Document]:
         return docs
     finally:
         tmp_path.unlink(missing_ok=True)
-
-
-def load_uploaded_files(files: Iterable[tuple[str, bytes]]) -> List[Document]:
-    documents: List[Document] = []
-    for file_name, content in files:
-        documents.extend(load_uploaded_file(file_name=file_name, content=content))
-    return documents
 
 
 def validate_url(url: str) -> str:
