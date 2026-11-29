@@ -66,3 +66,7 @@ notebook/
 /main.py
 
 ingestion_jobs/
+
+# Local scratch output
+output/
+tmp/

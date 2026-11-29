@@ -212,13 +212,6 @@ class ChromaVectorStore:
             item["chunk_count"] += 1
         return list(grouped.values())
 
-    def purge_system_documents(self) -> int:
-        records = self.collection.get(where={"user_id": "system"}, include=[])
-        ids = records.get("ids") or []
-        if ids:
-            self.collection.delete(ids=ids)
-        return len(ids)
-
     def migrate_legacy_records(self) -> Dict[str, int]:
         """Assign deterministic IDs to legacy tenant chunks without re-embedding them."""
         records = self.collection.get(include=["metadatas", "documents", "embeddings"])

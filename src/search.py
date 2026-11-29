@@ -1048,14 +1048,3 @@ class RAGSearch:
         )
         response = self._invoke_with_fallback(prompt)
         return (response.content or "").strip()
-
-    def search_and_summarize(self, query: str, top_k: int = 5, memory_context: str | None = None) -> str:
-        result = self.answer_with_sources(query=query, top_k=top_k, memory_context=memory_context)
-        return result.get("answer", EMPTY_ANSWER_MESSAGE)
-
-# Example usage
-# if __name__ == "__main__":
-#     rag_search = RAGSearch()
-#     query = "What is attention mechanism?"
-#     summary = rag_search.search_and_summarize(query, top_k=3)
-#     print("Summary:", summary)

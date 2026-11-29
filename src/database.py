@@ -293,14 +293,6 @@ class Database:
                 WHERE id = :id
             """), {"id": user_id})
 
-    def get_user(self, user_id: str) -> Optional[Dict[str, Any]]:
-        with self.engine.connect() as conn:
-            row = conn.execute(
-                text("SELECT id, email, name, picture, auth_provider, email_verified FROM users WHERE id = :id"),
-                {"id": user_id},
-            ).mappings().first()
-            return dict(row) if row else None
-
     # -----------------------------------------------------------------------
     # Thread Operations
     # -----------------------------------------------------------------------
@@ -385,21 +377,6 @@ class Database:
                 {"id": thread_id, "user_id": user_id, "title": clean_title},
             )
             return res.rowcount > 0
-
-    def touch_thread(self, thread_id: str, user_id: Optional[str] = None, title: Optional[str] = None) -> None:
-        params: Dict[str, Any] = {"id": thread_id}
-        clauses = ["updated_at = CURRENT_TIMESTAMP"]
-        if title:
-            clauses.append("title = :title")
-            params["title"] = title.strip()[:100]
-
-        sql = f"UPDATE threads SET {', '.join(clauses)} WHERE id = :id"
-        if user_id:
-            sql += " AND user_id = :user_id"
-            params["user_id"] = user_id
-
-        with self.engine.begin() as conn:
-            conn.execute(text(sql), params)
 
     def delete_thread(self, thread_id: str, user_id: str) -> bool:
         with self.engine.begin() as conn:
@@ -707,29 +684,6 @@ class Database:
                 {"request_id": request_id, "user_id": user_id, "thread_id": thread_id, "query_hash": query_hash},
             )
         return {"request_id": request_id, "user_id": user_id, "thread_id": thread_id, "query_hash": query_hash, "status": "created"}
-
-    def complete_query_request(self, request_id: str, user_id: str, answer: str, sources: List[Any]) -> None:
-        with self.engine.begin() as conn:
-            conn.execute(
-                text("""
-                    UPDATE query_requests
-                    SET status = 'complete', answer = :answer, sources_json = :sources, error = NULL,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE request_id = :request_id AND user_id = :user_id
-                """),
-                {"request_id": request_id, "user_id": user_id, "answer": answer, "sources": json.dumps(sources or [], ensure_ascii=False)},
-            )
-
-    def fail_query_request(self, request_id: str, user_id: str, error: str) -> None:
-        with self.engine.begin() as conn:
-            conn.execute(
-                text("""
-                    UPDATE query_requests
-                    SET status = 'failed', error = :error, updated_at = CURRENT_TIMESTAMP
-                    WHERE request_id = :request_id AND user_id = :user_id AND status = 'running'
-                """),
-                {"request_id": request_id, "user_id": user_id, "error": str(error)[:1000]},
-            )
 
     def decode_query_request(self, record: Dict[str, Any]) -> Dict[str, Any]:
         result = dict(record)
